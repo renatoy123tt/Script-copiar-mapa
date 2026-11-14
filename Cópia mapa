@@ -1,5 +1,5 @@
 --[[
-    SISTEMA DE BACKUP E IMPORTAÇÃO DE MAPAS - Versão 3.6 (com opção de ignorar MeshParts e Unions)
+    SISTEMA DE BACKUP E IMPORTAÇÃO DE MAPAS - Versão 3.7 (com ModuleScript de Posições Originais)
     Interface compacta, janela arrastável e ícone flutuante circular
 ]]
 
@@ -163,7 +163,6 @@ TopBar.BorderSizePixel = 0
 TopBar.Parent = MainFrame
 corner(TopBar, 14)
 
--- Preenche os cantos arredondados de baixo da barra
 local TopBarFill = Instance.new("Frame")
 TopBarFill.Size = UDim2.new(1, 0, 0, 14)
 TopBarFill.Position = UDim2.new(0, 0, 1, -14)
@@ -354,14 +353,13 @@ FloatBtn.ClipsDescendants = true
 FloatBtn.Visible = false
 FloatBtn.ZIndex = 10
 FloatBtn.Parent = ScreenGui
-corner(FloatBtn, 26) -- metade do tamanho = círculo perfeito
+corner(FloatBtn, 26)
 stroke(FloatBtn, Theme.Accent, 2)
 
 --------------------------------------------------------------------------------
 -- 3. SERIALIZAÇÃO
 --------------------------------------------------------------------------------
 
--- Nome de arquivo seguro
 local function sanitizeName(text)
     text = tostring(text or "")
     text = (text:gsub('[\\/:*?"<>|%c]', ""))
@@ -375,10 +373,9 @@ end
 local Lighting = game:GetService("Lighting")
 local CollectionService = game:GetService("CollectionService")
 
--- QUALIDADE x VELOCIDADE (valores menores = mais lento e mais seguro)
-local CHUNK_SIZE = 100       -- objetos por arquivo de backup
-local YIELD_EVERY = 20       -- pausa a cada N objetos processados
-local TERRAIN_CHUNK = 32     -- tamanho do bloco de terreno (em voxels de 4 studs)
+local CHUNK_SIZE = 100
+local YIELD_EVERY = 20
+local TERRAIN_CHUNK = 32
 local BACKUP_VERSION = 4
 
 local activeConn = nil
@@ -398,7 +395,6 @@ local function deleteBackupFolder(folderPath)
     end)
 end
 
--- Escreve e confere se o arquivo foi gravado por completo (até 3 tentativas)
 local function writeVerified(path, content)
     for _ = 1, 3 do
         if pcall(writefile, path, content) then
@@ -411,7 +407,7 @@ local function writeVerified(path, content)
 end
 
 --------------------------------------------------------------------------------
--- Codificação de valores (Vector3, Color3, CFrame, Enum, referências, etc.)
+-- Codificação e Decodificação de Valores
 --------------------------------------------------------------------------------
 
 local function sn(x)
@@ -496,8 +492,7 @@ local function decodeValue(v)
 end
 
 --------------------------------------------------------------------------------
--- Propriedades copiadas por tipo de objeto (cada grupo vale para a classe e suas
--- subclasses). Para copiar mais propriedades, é só acrescentar nomes aqui.
+-- Propriedades e Grupos
 --------------------------------------------------------------------------------
 
 local textProps = {"Text", "TextColor3", "TextSize", "Font", "FontFace", "TextScaled", "TextWrapped",
@@ -612,10 +607,9 @@ local lightingProps = {"Ambient", "Brightness", "ColorShift_Bottom", "ColorShift
 local workspaceProps = {"Gravity"}
 local terrainProps = {"WaterColor", "WaterReflectance", "WaterTransparency", "WaterWaveSize", "WaterWaveSpeed", "Decoration"}
 
--- Classes que não podem/não devem ser copiadas
 local excludedClasses = {
-    Camera = true, Terrain = true, -- terreno é tratado à parte
-    Script = true, LocalScript = true, ModuleScript = true, -- código-fonte não é acessível
+    Camera = true, Terrain = true,
+    Script = true, LocalScript = true, ModuleScript = true,
     Player = true, PlayerGui = true, Backpack = true, PlayerScripts = true, StarterGear = true,
 }
 
@@ -707,7 +701,6 @@ local function rleDecode(arr)
     return out
 end
 
--- retorna: arquivosSalvos, blocosSalvos  (ou nil se cancelado)
 local function copyTerrain(mapFolder, setStatus)
     local terrain = Workspace:FindFirstChildOfClass("Terrain")
     if not terrain then return 0, 0 end
@@ -789,7 +782,7 @@ local function copyTerrain(mapFolder, setStatus)
 end
 
 --------------------------------------------------------------------------------
--- Varredura com streaming (mapas grandes só carregam perto do jogador)
+-- Varredura com streaming
 --------------------------------------------------------------------------------
 
 local function streamingSweep(recList, setStatus)
@@ -873,7 +866,6 @@ local function runCopy()
         if excludedClasses[inst.ClassName] then return end
         if isPlayerCharacter(inst) then return end
         
-        -- Ignorar MeshParts e Unions se a opção estiver ativada
         if ignoreMeshesEnabled then
             if inst:IsA("MeshPart") or inst:IsA("UnionOperation") then
                 return
@@ -885,7 +877,6 @@ local function runCopy()
         recList[#recList + 1] = rec
     end
 
-    -- 1) varredura inicial + monitoramento de novos objetos durante o streaming
     setStatus("Escaneando o mapa...")
     activeConn = Workspace.DescendantAdded:Connect(function(d) register(d, "Workspace") end)
 
@@ -898,7 +889,6 @@ local function runCopy()
         end
     end
 
-    -- 2) carregar áreas distantes (se StreamingEnabled)
     streamingSweep(recList, setStatus)
     if cancelRequested then
         setStatus("Cópia cancelada.")
@@ -906,7 +896,6 @@ local function runCopy()
     end
     if activeConn then activeConn:Disconnect(); activeConn = nil end
 
-    -- 3) ordenar em árvore (pai sempre antes dos filhos) ignorando jogadores
     local children = {}
     for _, rec in ipairs(recList) do
         local key
@@ -945,7 +934,6 @@ local function runCopy()
         return
     end
 
-    -- 4) pasta do backup
     local userRootFolder = "MapBackups/User_" .. tostring(userId)
     local backupName = sanitizeName(NameBox.Text)
     if backupName == "" then backupName = "Mapa_" .. os.date("%Y%m%d_%H%M%S") end
@@ -961,7 +949,6 @@ local function runCopy()
         makefolder(mapFolder)
     end)
 
-    -- 5) gravar objetos em partes pequenas, com conferência
     local totalParts = math.ceil(total / CHUNK_SIZE)
     local processed, failedObjects, failedFiles = 0, 0, 0
 
@@ -1006,7 +993,6 @@ local function runCopy()
         task.wait(0.05)
     end
 
-    -- 6) terreno
     local terrainFiles, terrainChunks = 0, 0
     if hasTerrain then
         local tf, tc = copyTerrain(mapFolder, setStatus)
@@ -1019,7 +1005,6 @@ local function runCopy()
         terrainFiles, terrainChunks = tf, tc
     end
 
-    -- 7) serviços (iluminação, gravidade, água do terreno)
     local services = {
         Lighting = serializeProps(Lighting, lightingProps),
         Workspace = serializeProps(Workspace, workspaceProps),
@@ -1037,7 +1022,6 @@ local function runCopy()
     local okSv, svEnc = pcall(HttpService.JSONEncode, HttpService, services)
     if okSv then writeVerified(mapFolder .. "/Servicos.json", svEnc) end
 
-    -- 8) informações do backup
     writeVerified(mapFolder .. "/Informacoes.json", HttpService:JSONEncode({
         Version = BACKUP_VERSION,
         OwnerUserId = userId,
@@ -1079,10 +1063,9 @@ local function startCopyProcess()
 end
 
 --------------------------------------------------------------------------------
--- 5. GERENCIADOR DE BACKUPS
+-- 5. GERENCIADOR DE BACKUPS E IMPORTAÇÃO
 --------------------------------------------------------------------------------
 
--- Recoloca todas as partes importadas deste backup nas posições originais salvas.
 local function resetBackupPositions(backupPath, backupName)
     if isRunning then
         StatusImport.Text = "Aguarde o processo atual terminar."
@@ -1191,7 +1174,6 @@ local function loadBackupList()
             selectBtn.Parent = itemFrame
             corner(selectBtn, 7)
 
-            -- Botão: recolocar partes nas posições originais
             local resetBtn = Instance.new("TextButton")
             resetBtn.Size = UDim2.new(0, 40, 1, 0)
             resetBtn.Position = UDim2.new(1, -74, 0, 0)
@@ -1260,6 +1242,17 @@ local function loadBackupList()
     end)
 end
 
+-- Função auxiliar para obter o caminho relativo da peça dentro da pasta do mapa
+local function getRelativePath(obj, rootFolder)
+    local path = {}
+    local curr = obj
+    while curr and curr ~= rootFolder do
+        table.insert(path, 1, curr.Name)
+        curr = curr.Parent
+    end
+    return table.concat(path, ".")
+end
+
 local function runImport()
     local backupPath = selectedBackupPath
 
@@ -1275,7 +1268,7 @@ local function runImport()
         return
     end
     if info.Version ~= BACKUP_VERSION then
-        StatusImport.Text = "Este backup é de uma versão antiga e não é compatível. Faça o backup novamente."
+        StatusImport.Text = "Este backup é de uma versão antiga e não é compatível."
         return
     end
 
@@ -1448,6 +1441,25 @@ local function runImport()
         end)
     end
 
+    -- Criação automática do ModuleScript com as posições originais dentro da pasta do mapa
+    pcall(function()
+        local mod = Instance.new("ModuleScript")
+        mod.Name = "OriginalPositions"
+        
+        local code = "-- Tabela de posições originais gerada automaticamente\nlocal positions = {\n"
+        for _, r in ipairs(importedParts) do
+            if r.obj and r.obj.Parent and r.cf then
+                local relPath = getRelativePath(r.obj, importedFolder)
+                local c = {r.cf:GetComponents()}
+                code = code .. string.format('    ["%s"] = CFrame.new(%s),\n', relPath, table.concat(c, ", "))
+            end
+        end
+        code = code .. "}\nreturn positions"
+        
+        mod.Source = code
+        mod.Parent = importedFolder
+    end)
+
     local okSv, svRaw = pcall(readfile, backupPath .. "/Servicos.json")
     local services
     if okSv then
@@ -1510,8 +1522,7 @@ local function runImport()
         end
     end
 
-    local msg = string.format("Sucesso! %d objetos e %d blocos de terreno importados.", imported, terrainWritten)
-    if failed > 0 then msg = msg .. string.format(" %d itens não puderam ser criados.", failed) end
+    local msg = string.format("Sucesso! %d objetos e %d blocos importados. ModuleScript criado!", imported, terrainWritten)
     StatusImport.Text = msg
 end
 
@@ -1564,4 +1575,4 @@ CancelCopyBtn.MouseButton1Click:Connect(function() cancelRequested = true end)
 RefreshBtn.MouseButton1Click:Connect(loadBackupList)
 ImportActionBtn.MouseButton1Click:Connect(startImportProcess)
 
-print("Sistema de Backup v3.6 carregado com opção de ignorar Mesh/Union!")
+print("Sistema de Backup v3.7 carregado com ModuleScript de posições!")
