@@ -1,8 +1,6 @@
 --[[
-    SISTEMA DE BACKUP E IMPORTAÇÃO DE MAPAS - Versão 3.5 (cópia completa, hierarquia, terreno, sem jogadores)
+    SISTEMA DE BACKUP E IMPORTAÇÃO DE MAPAS - Versão 3.6 (com opção de ignorar MeshParts e Unions)
     Interface compacta, janela arrastável e ícone flutuante circular
-    Novo: botão 📍 em cada backup salvo, que recoloca todas as partes importadas nas posições originais
-    (nada é ancorado pelo script)
 ]]
 
 local Players = game:GetService("Players")
@@ -30,6 +28,7 @@ local hasFileAPI = type(writefile) == "function" and type(readfile) == "function
 local isRunning = false
 local cancelRequested = false
 local selectedBackupPath = nil
+local ignoreMeshesEnabled = false -- Estado da opção de ignorar Mesh/Union
 
 -- Partes importadas nesta sessão, por backup: importedRegistry[caminho] = { {obj = Part, cf = CFrame original}, ... }
 local importedRegistry = {}
@@ -242,13 +241,41 @@ NamePad.PaddingLeft = UDim.new(0, 10)
 NamePad.PaddingRight = UDim.new(0, 10)
 NamePad.Parent = NameBox
 
-local CopyActionBtn = newButton(CopyContainer, "CRIAR BACKUP", Theme.Success, UDim2.new(1, 0, 0, 38), UDim2.new(0, 0, 0, 40), 13)
-local CancelCopyBtn = newButton(CopyContainer, "CANCELAR", Theme.Danger, UDim2.new(1, 0, 0, 38), UDim2.new(0, 0, 0, 40), 13)
+-- Botão de Alternância: Ignorar MeshParts e Unions
+local ToggleMeshBtn = Instance.new("TextButton")
+ToggleMeshBtn.Size = UDim2.new(1, 0, 0, 30)
+ToggleMeshBtn.Position = UDim2.new(0, 0, 0, 40)
+ToggleMeshBtn.BackgroundColor3 = Theme.Surface
+ToggleMeshBtn.BorderSizePixel = 0
+ToggleMeshBtn.Font = Enum.Font.Gotham
+ToggleMeshBtn.Text = "  ⬜ Ignorar MeshParts e Unions"
+ToggleMeshBtn.TextColor3 = Theme.Muted
+ToggleMeshBtn.TextSize = 11
+ToggleMeshBtn.TextXAlignment = Enum.TextXAlignment.Left
+ToggleMeshBtn.Parent = CopyContainer
+corner(ToggleMeshBtn, 8)
+stroke(ToggleMeshBtn, Theme.Stroke, 1)
+
+ToggleMeshBtn.MouseButton1Click:Connect(function()
+    ignoreMeshesEnabled = not ignoreMeshesEnabled
+    if ignoreMeshesEnabled then
+        ToggleMeshBtn.Text = "  ☑️ Ignorar MeshParts e Unions"
+        ToggleMeshBtn.TextColor3 = Theme.Text
+        ToggleMeshBtn.BackgroundColor3 = Theme.Surface2
+    else
+        ToggleMeshBtn.Text = "  ⬜ Ignorar MeshParts e Unions"
+        ToggleMeshBtn.TextColor3 = Theme.Muted
+        ToggleMeshBtn.BackgroundColor3 = Theme.Surface
+    end
+end)
+
+local CopyActionBtn = newButton(CopyContainer, "CRIAR BACKUP", Theme.Success, UDim2.new(1, 0, 0, 38), UDim2.new(0, 0, 0, 76), 13)
+local CancelCopyBtn = newButton(CopyContainer, "CANCELAR", Theme.Danger, UDim2.new(1, 0, 0, 38), UDim2.new(0, 0, 0, 76), 13)
 CancelCopyBtn.Visible = false
 
 local ProgressBgC = Instance.new("Frame")
 ProgressBgC.Size = UDim2.new(1, 0, 0, 8)
-ProgressBgC.Position = UDim2.new(0, 0, 0, 88)
+ProgressBgC.Position = UDim2.new(0, 0, 0, 124)
 ProgressBgC.BackgroundColor3 = Theme.Surface2
 ProgressBgC.BorderSizePixel = 0
 ProgressBgC.Parent = CopyContainer
@@ -262,8 +289,8 @@ ProgressBarC.Parent = ProgressBgC
 corner(ProgressBarC, 4)
 
 local CopyCard = Instance.new("Frame")
-CopyCard.Size = UDim2.new(1, 0, 1, -106)
-CopyCard.Position = UDim2.new(0, 0, 0, 104)
+CopyCard.Size = UDim2.new(1, 0, 1, -142)
+CopyCard.Position = UDim2.new(0, 0, 0, 140)
 CopyCard.BackgroundColor3 = Theme.Surface
 CopyCard.BorderSizePixel = 0
 CopyCard.Parent = CopyContainer
@@ -845,6 +872,14 @@ local function runCopy()
         if inst == ScreenGui then return end
         if excludedClasses[inst.ClassName] then return end
         if isPlayerCharacter(inst) then return end
+        
+        -- Ignorar MeshParts e Unions se a opção estiver ativada
+        if ignoreMeshesEnabled then
+            if inst:IsA("MeshPart") or inst:IsA("UnionOperation") then
+                return
+            end
+        end
+
         local rec = {inst = inst, parent = inst.Parent, root = root}
         records[inst] = rec
         recList[#recList + 1] = rec
@@ -1048,7 +1083,6 @@ end
 --------------------------------------------------------------------------------
 
 -- Recoloca todas as partes importadas deste backup nas posições originais salvas.
--- Não mexe em Anchored: só reposiciona (CFrame) e zera a velocidade das partes.
 local function resetBackupPositions(backupPath, backupName)
     if isRunning then
         StatusImport.Text = "Aguarde o processo atual terminar."
@@ -1251,7 +1285,7 @@ local function runImport()
 
     local idMap, pending, sizeFix = {}, {}, {}
     local importedParts = {}
-    importedRegistry[backupPath] = importedParts -- guarda as partes e posições originais deste backup
+    importedRegistry[backupPath] = importedParts
     local imported, failed, n = 0, 0, 0
     local totalParts = info.TotalParts or 0
 
@@ -1297,7 +1331,6 @@ local function runImport()
                         end
                     end
 
-                    -- guarda a posição original de cada parte (usada pelo botão 📍)
                     pcall(function()
                         if obj:IsA("BasePart") then
                             for _, pair in ipairs(entry.P or {}) do
@@ -1309,8 +1342,6 @@ local function runImport()
                         end
                     end)
 
-                    -- MeshParts e Unions: o Roblox redefine o tamanho quando a malha carrega,
-                    -- então guardamos o tamanho/posição originais para reaplicar depois
                     pcall(function()
                         if obj:IsA("MeshPart") or obj:IsA("UnionOperation") then
                             local fix = {obj = obj}
@@ -1350,7 +1381,6 @@ local function runImport()
         task.wait(0.02)
     end
 
-    -- referências entre objetos (Part0, Part1, PrimaryPart, Attachment0...)
     for _, p in ipairs(pending) do
         pcall(function()
             if p.id then
@@ -1362,8 +1392,6 @@ local function runImport()
         end)
     end
 
-    -- Verificação final: percorre TODAS as MeshParts/Unions importadas (em qualquer nível de
-    -- Models dentro de Models) e corrige o tamanho até que nenhuma esteja diferente do original
     if #sizeFix > 0 then
         pcall(function()
             local list = {}
@@ -1384,7 +1412,6 @@ local function runImport()
             end)
         end
 
-        -- vigia: se o Roblox redefinir o tamanho depois (malha carregando), corrige de novo
         local watchers = {}
         for _, f in ipairs(sizeFix) do
             local ok, conn = pcall(function()
@@ -1410,7 +1437,7 @@ local function runImport()
                 round, wrongCount, #sizeFix)
             if wrongCount == 0 then
                 stableRounds = stableRounds + 1
-                if stableRounds >= 3 then break end -- 3 rodadas seguidas sem nenhuma errada
+                if stableRounds >= 3 then break end
             else
                 stableRounds = 0
             end
@@ -1421,7 +1448,6 @@ local function runImport()
         end)
     end
 
-    -- serviços e terreno
     local okSv, svRaw = pcall(readfile, backupPath .. "/Servicos.json")
     local services
     if okSv then
@@ -1516,7 +1542,7 @@ local function setTab(copy)
     TabCopyBtn.BackgroundColor3 = copy and Theme.Accent or Theme.Surface
     TabCopyBtn.TextColor3 = copy and Theme.Text or Theme.Muted
     TabImportBtn.BackgroundColor3 = copy and Theme.Surface or Theme.Accent
-    TabImportBtn.TextColor3 = copy and Theme.Muted or Theme.Text
+    TabImportBtn.TextColor3 = Theme.Muted or Theme.Text
     if not copy then loadBackupList() end
 end
 
@@ -1528,7 +1554,6 @@ MinimizeBtn.MouseButton1Click:Connect(function()
     FloatBtn.Visible = true
 end)
 
--- Ícone: arrasta livremente; toque simples reabre a janela
 makeDraggable(FloatBtn, FloatBtn, function()
     MainFrame.Visible = true
     FloatBtn.Visible = false
@@ -1539,4 +1564,4 @@ CancelCopyBtn.MouseButton1Click:Connect(function() cancelRequested = true end)
 RefreshBtn.MouseButton1Click:Connect(loadBackupList)
 ImportActionBtn.MouseButton1Click:Connect(startImportProcess)
 
-print("Sistema de Backup v3.5 carregado!")
+print("Sistema de Backup v3.6 carregado com opção de ignorar Mesh/Union!")
