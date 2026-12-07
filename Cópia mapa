@@ -1,5 +1,6 @@
 --[[
-    SISTEMA DE BACKUP E IMPORTAÇÃO DE MAPAS - Versão 3.7 (com ModuleScript de Posições Originais)
+    SISTEMA DE BACKUP E IMPORTAÇÃO DE MAPAS - Versão 3.8
+    (ModuleScript de Posições Originais + Exportação .rbxm)
     Interface compacta, janela arrastável e ícone flutuante circular
 ]]
 
@@ -142,13 +143,13 @@ local function makeDraggable(handle, target, onTap)
 end
 
 --------------------------------------------------------------------------------
--- 2. JANELA PRINCIPAL (300 x 330)
+-- 2. JANELA PRINCIPAL (300 x 370)
 --------------------------------------------------------------------------------
 
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
-MainFrame.Size = UDim2.fromOffset(300, 330)
-MainFrame.Position = UDim2.new(0.5, -150, 0.5, -165)
+MainFrame.Size = UDim2.fromOffset(300, 370)
+MainFrame.Position = UDim2.new(0.5, -150, 0.5, -185)
 MainFrame.BackgroundColor3 = Theme.Bg
 MainFrame.BorderSizePixel = 0
 MainFrame.Parent = ScreenGui
@@ -333,8 +334,10 @@ UIListBS.Parent = BackupScroll
 local RefreshBtn = newButton(ImportContainer, "↻ Atualizar", Theme.Surface2, UDim2.new(0.4, -3, 0, 36), UDim2.new(0, 0, 0, 126), 12)
 local ImportActionBtn = newButton(ImportContainer, "IMPORTAR", Theme.Accent, UDim2.new(0.6, -3, 0, 36), UDim2.new(0.4, 3, 0, 126), 12)
 
+local ExportBtn = newButton(ImportContainer, "📦 EXPORTAR .RBXM", Theme.Warn, UDim2.new(1, 0, 0, 32), UDim2.new(0, 0, 0, 170), 12)
+
 local StatusImport = newLabel(ImportContainer, "Selecione um dos seus backups na lista.",
-    UDim2.new(1, 0, 0, 40), UDim2.new(0, 2, 0, 170), 11)
+    UDim2.new(1, 0, 0, 60), UDim2.new(0, 2, 0, 208), 11)
 
 --------------------------------------------------------------------------------
 -- ÍCONE FLUTUANTE CIRCULAR (arrastável)
@@ -865,7 +868,7 @@ local function runCopy()
         if inst == ScreenGui then return end
         if excludedClasses[inst.ClassName] then return end
         if isPlayerCharacter(inst) then return end
-        
+
         if ignoreMeshesEnabled then
             if inst:IsA("MeshPart") or inst:IsA("UnionOperation") then
                 return
@@ -1445,7 +1448,7 @@ local function runImport()
     pcall(function()
         local mod = Instance.new("ModuleScript")
         mod.Name = "OriginalPositions"
-        
+
         local code = "-- Tabela de posições originais gerada automaticamente\nlocal positions = {\n"
         for _, r in ipairs(importedParts) do
             if r.obj and r.obj.Parent and r.cf then
@@ -1455,7 +1458,7 @@ local function runImport()
             end
         end
         code = code .. "}\nreturn positions"
-        
+
         mod.Source = code
         mod.Parent = importedFolder
     end)
@@ -1544,6 +1547,350 @@ local function startImportProcess()
 end
 
 --------------------------------------------------------------------------------
+-- 5.5 EXPORTAR RBXM (formato binário)
+--------------------------------------------------------------------------------
+
+local function u32(n) return string.pack("<I4", n) end
+local function lp(s) return u32(#s) .. s end
+
+local function map(t, f)
+    local o = table.create(#t)
+    for i = 1, #t do o[i] = f(t[i]) end
+    return o
+end
+
+local function interleave(vals)
+    local cols = {{}, {}, {}, {}}
+    for i = 1, #vals do
+        local v = vals[i]
+        cols[1][i] = string.char(bit32.band(bit32.rshift(v, 24), 255))
+        cols[2][i] = string.char(bit32.band(bit32.rshift(v, 16), 255))
+        cols[3][i] = string.char(bit32.band(bit32.rshift(v, 8), 255))
+        cols[4][i] = string.char(bit32.band(v, 255))
+    end
+    return table.concat(cols[1]) .. table.concat(cols[2]) .. table.concat(cols[3]) .. table.concat(cols[4])
+end
+
+local function interleave64(vals)
+    local cols = {}
+    for b = 1, 8 do cols[b] = {} end
+    for i, n in ipairs(vals) do
+        local z = n >= 0 and n * 2 or (-n) * 2 - 1
+        for b = 1, 8 do
+            cols[b][i] = string.char(math.floor(z / 256 ^ (8 - b)) % 256)
+        end
+    end
+    local out = {}
+    for b = 1, 8 do out[b] = table.concat(cols[b]) end
+    return table.concat(out)
+end
+
+local function zz(n)
+    n = math.floor(n)
+    return bit32.bxor(bit32.lshift(n, 1), bit32.arshift(n, 31))
+end
+
+local function fbits(x)
+    return bit32.lrotate(string.unpack("<I4", string.pack("<f", x)), 1)
+end
+
+local function fa(vals, getter)
+    return interleave(map(vals, function(v) return fbits(getter(v)) end))
+end
+
+local function refArray(list)
+    local out, prev = {}, 0
+    for i, r in ipairs(list) do
+        out[i] = zz(r - prev)
+        prev = r
+    end
+    return interleave(out)
+end
+
+local function encodeVals(tc, vals)
+    if tc == 0x01 then
+        return table.concat(map(vals, lp))
+    elseif tc == 0x02 then
+        return table.concat(map(vals, function(v) return v and "\1" or "\0" end))
+    elseif tc == 0x03 then
+        return interleave(map(vals, zz))
+    elseif tc == 0x04 then
+        return interleave(map(vals, fbits))
+    elseif tc == 0x05 then
+        return table.concat(map(vals, function(v) return string.pack("<d", v) end))
+    elseif tc == 0x06 then
+        return fa(vals, function(v) return v.Scale end)
+            .. interleave(map(vals, function(v) return zz(v.Offset) end))
+    elseif tc == 0x07 then
+        return fa(vals, function(v) return v.X.Scale end)
+            .. fa(vals, function(v) return v.Y.Scale end)
+            .. interleave(map(vals, function(v) return zz(v.X.Offset) end))
+            .. interleave(map(vals, function(v) return zz(v.Y.Offset) end))
+    elseif tc == 0x0B then
+        return interleave(map(vals, function(v) return v.Number end))
+    elseif tc == 0x0C then
+        return fa(vals, function(v) return v.R end)
+            .. fa(vals, function(v) return v.G end)
+            .. fa(vals, function(v) return v.B end)
+    elseif tc == 0x0D then
+        return fa(vals, function(v) return v.X end) .. fa(vals, function(v) return v.Y end)
+    elseif tc == 0x0E then
+        return fa(vals, function(v) return v.X end)
+            .. fa(vals, function(v) return v.Y end)
+            .. fa(vals, function(v) return v.Z end)
+    elseif tc == 0x10 then
+        local rot = {}
+        for i, v in ipairs(vals) do
+            local c = {v:GetComponents()}
+            rot[i] = "\0" .. string.pack("<fffffffff", c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12])
+        end
+        return table.concat(rot)
+            .. fa(vals, function(v) return v.X end)
+            .. fa(vals, function(v) return v.Y end)
+            .. fa(vals, function(v) return v.Z end)
+    elseif tc == 0x12 then
+        return interleave(map(vals, function(v) return v.Value end))
+    elseif tc == 0x13 then
+        return refArray(vals)
+    elseif tc == 0x15 then
+        return table.concat(map(vals, function(v)
+            local s = {u32(#v.Keypoints)}
+            for _, k in ipairs(v.Keypoints) do s[#s + 1] = string.pack("<fff", k.Time, k.Value, k.Envelope) end
+            return table.concat(s)
+        end))
+    elseif tc == 0x16 then
+        return table.concat(map(vals, function(v)
+            local s = {u32(#v.Keypoints)}
+            for _, k in ipairs(v.Keypoints) do
+                s[#s + 1] = string.pack("<fffff", k.Time, k.Value.R, k.Value.G, k.Value.B, 0)
+            end
+            return table.concat(s)
+        end))
+    elseif tc == 0x17 then
+        return table.concat(map(vals, function(v) return string.pack("<ff", v.Min, v.Max) end))
+    elseif tc == 0x18 then
+        return fa(vals, function(v) return v.Min.X end) .. fa(vals, function(v) return v.Min.Y end)
+            .. fa(vals, function(v) return v.Max.X end) .. fa(vals, function(v) return v.Max.Y end)
+    elseif tc == 0x19 then
+        return table.concat(map(vals, function(v)
+            return "\1" .. string.pack("<fffff", v.Density, v.Friction, v.Elasticity, v.FrictionWeight, v.ElasticityWeight)
+        end))
+    elseif tc == 0x1A then
+        local function ch(f)
+            return table.concat(map(vals, function(v) return string.char(math.floor(f(v) * 255 + 0.5)) end))
+        end
+        return ch(function(v) return v.R end) .. ch(function(v) return v.G end) .. ch(function(v) return v.B end)
+    elseif tc == 0x1B then
+        return interleave64(map(vals, math.floor))
+    elseif tc == 0x20 then
+        return table.concat(map(vals, function(v)
+            return lp(v.Family) .. string.pack("<I2B", v.Weight.Value, v.Style.Value) .. lp("")
+        end))
+    end
+    return nil
+end
+
+local INT_PROPS = {ZIndex = true, LayoutOrder = true, TextSize = true, BorderSizePixel = true,
+    RootPriority = true, StarCount = true, Segments = true, Duration = true, ScrollBarThickness = true}
+local SKIP_PROPS = {WorldPivot = true, CanvasPosition = true, Playing = true, TimePosition = true}
+
+local bpCache = {}
+local function isBasePartClass(cn)
+    if bpCache[cn] == nil then
+        local ok, res = pcall(function()
+            local o = Instance.new(cn)
+            local r = o:IsA("BasePart")
+            o:Destroy()
+            return r
+        end)
+        bpCache[cn] = (ok and res) or false
+    end
+    return bpCache[cn]
+end
+
+-- retorna: código do tipo, nome da propriedade no arquivo
+local function classify(className, name, v)
+    local t = typeof(v)
+    if t == "boolean" then return 0x02, name
+    elseif t == "string" then return 0x01, name
+    elseif t == "number" then
+        if className == "IntValue" and name == "Value" then return 0x1B, name end
+        if className == "NumberValue" and name == "Value" then return 0x05, name end
+        if INT_PROPS[name] then return 0x03, name end
+        return 0x04, name
+    elseif t == "EnumItem" then return 0x12, name
+    elseif t == "Vector3" then
+        if name == "Size" and isBasePartClass(className) then return 0x0E, "size" end
+        return 0x0E, name
+    elseif t == "Vector2" then return 0x0D, name
+    elseif t == "Color3" then
+        if name == "Color" and isBasePartClass(className) then return 0x1A, "Color3uint8" end
+        return 0x0C, name
+    elseif t == "CFrame" then return 0x10, name
+    elseif t == "UDim" then return 0x06, name
+    elseif t == "UDim2" then return 0x07, name
+    elseif t == "NumberSequence" then return 0x15, name
+    elseif t == "ColorSequence" then return 0x16, name
+    elseif t == "NumberRange" then return 0x17, name
+    elseif t == "BrickColor" then return 0x0B, name
+    elseif t == "Rect" then return 0x18, name
+    elseif t == "PhysicalProperties" then return 0x19, name
+    elseif t == "Font" then return 0x20, name
+    end
+    return nil
+end
+
+local function chunk(name4, payload)
+    return name4 .. u32(0) .. u32(#payload) .. u32(0) .. payload
+end
+
+local function runExport()
+    local backupPath = selectedBackupPath
+    local backupName = backupPath:match("([^/\\]+)$") or "Mapa"
+    local function setStatus(t) StatusImport.Text = t end
+
+    local okInfo, infoRaw = pcall(readfile, backupPath .. "/Informacoes.json")
+    if not okInfo then setStatus("Erro: arquivo de informações inexistente."); return end
+    local okDec, info = pcall(HttpService.JSONDecode, HttpService, infoRaw)
+    if not okDec or info.OwnerUserId ~= userId then
+        setStatus("Acesso negado! Este backup pertence a outro jogador."); return
+    end
+    if info.Version ~= BACKUP_VERSION then
+        setStatus("Backup de versão antiga, incompatível."); return
+    end
+
+    -- 1) lê todas as partes. Id 0 = Folder raiz sintética que guarda tudo.
+    local insts = {{Id = 0, ParentId = -1, ClassName = "Folder", Name = backupName, P = {}}}
+    for partIdx = 1, info.TotalParts or 0 do
+        local okP, raw = pcall(readfile, string.format("%s/Parte_%03d.json", backupPath, partIdx))
+        if okP then
+            local okD, data = pcall(HttpService.JSONDecode, HttpService, raw)
+            if okD and data.Objects then
+                for _, e in ipairs(data.Objects) do insts[#insts + 1] = e end
+            end
+        end
+        setStatus(string.format("Lendo parte %d / %d", partIdx, info.TotalParts or 0))
+        task.wait()
+    end
+
+    local idSet = {}
+    for _, e in ipairs(insts) do idSet[e.Id] = true end
+
+    -- 2) agrupa por classe e converte propriedades
+    local classes, classOrder = {}, {}
+    for i, e in ipairs(insts) do
+        local cls = classes[e.ClassName]
+        if not cls then
+            cls = {idx = #classOrder, name = e.ClassName, list = {}, names = {}, nameSeen = {}}
+            classes[e.ClassName] = cls
+            classOrder[#classOrder + 1] = cls
+        end
+        cls.list[#cls.list + 1] = e
+
+        local props = {}
+        props["Name"] = {0x01, e.Name or e.ClassName}
+        for _, pair in ipairs(e.P or {}) do
+            local name, enc = pair[1], pair[2]
+            if not SKIP_PROPS[name] then
+                if type(enc) == "table" and enc._t == "Ref" then
+                    if idSet[enc.id] then props[name] = {0x13, enc.id} end
+                else
+                    local ok, v = pcall(decodeValue, enc)
+                    if ok and v ~= nil then
+                        local tc, fname = classify(e.ClassName, name, v)
+                        if tc then props[fname] = {tc, v} end
+                    end
+                end
+            end
+        end
+        if e.T and #e.T > 0 then props["Tags"] = {0x01, table.concat(e.T, "\0")} end
+
+        e._props = props
+        for name in pairs(props) do
+            if not cls.nameSeen[name] then
+                cls.nameSeen[name] = true
+                cls.names[#cls.names + 1] = name
+            end
+        end
+        if i % 500 == 0 then
+            setStatus(string.format("Convertendo %d / %d", i, #insts))
+            task.wait()
+        end
+    end
+
+    -- 3) monta os chunks
+    local out = {}
+    out[1] = "<roblox!\137\255\13\10\26\10" .. string.pack("<I2", 0)
+        .. string.pack("<i4", #classOrder) .. string.pack("<i4", #insts) .. string.rep("\0", 8)
+
+    for _, cls in ipairs(classOrder) do
+        local refs = map(cls.list, function(e) return e.Id end)
+        out[#out + 1] = chunk("INST", u32(cls.idx) .. lp(cls.name) .. "\0" .. u32(#refs) .. refArray(refs))
+    end
+
+    for ci, cls in ipairs(classOrder) do
+        for _, name in ipairs(cls.names) do
+            local tc, first
+            for _, e in ipairs(cls.list) do
+                local p = e._props[name]
+                if p then tc = p[1]; first = p[2]; break end
+            end
+            local vals = {}
+            for i, e in ipairs(cls.list) do
+                local p = e._props[name]
+                if p and p[1] == tc then
+                    vals[i] = p[2]
+                elseif tc == 0x13 then
+                    vals[i] = -1
+                elseif name == "Tags" then
+                    vals[i] = ""
+                else
+                    vals[i] = first
+                end
+            end
+            local okE, payload = pcall(encodeVals, tc, vals)
+            if okE and payload then
+                out[#out + 1] = chunk("PROP", u32(cls.idx) .. lp(name) .. string.char(tc) .. payload)
+            end
+        end
+        setStatus(string.format("Gerando propriedades %d / %d classes", ci, #classOrder))
+        task.wait()
+    end
+
+    local children, parents = {}, {}
+    for _, e in ipairs(insts) do
+        children[#children + 1] = e.Id
+        parents[#parents + 1] = (e.ParentId == -1) and -1 or ((idSet[e.ParentId] or e.ParentId == 0) and e.ParentId or 0)
+    end
+    out[#out + 1] = chunk("PRNT", "\0" .. u32(#children) .. refArray(children) .. refArray(parents))
+    out[#out + 1] = chunk("END\0", "</roblox>")
+
+    -- 4) grava na pasta workspace do executor
+    setStatus("Gravando arquivo...")
+    local fileName = sanitizeName(backupName)
+    if fileName == "" then fileName = "Mapa" end
+    local path = fileName .. ".rbxm"
+    local data = table.concat(out)
+    if writeVerified(path, data) then
+        setStatus(string.format("Pronto! %d objetos → workspace/%s (%.1f MB)", #insts - 1, path, #data / 1048576))
+    else
+        setStatus("Erro ao gravar o .rbxm (arquivo grande demais?).")
+    end
+end
+
+local function startExportProcess()
+    if isRunning then return end
+    if not hasFileAPI then StatusImport.Text = "Erro: sem acesso a arquivos."; return end
+    if not selectedBackupPath then StatusImport.Text = "Erro: selecione um backup na lista!"; return end
+    isRunning = true
+    task.spawn(function()
+        local ok, err = pcall(runExport)
+        if not ok then StatusImport.Text = "Erro ao exportar: " .. tostring(err) end
+        isRunning = false
+    end)
+end
+
+--------------------------------------------------------------------------------
 -- 6. EVENTOS
 --------------------------------------------------------------------------------
 
@@ -1553,7 +1900,7 @@ local function setTab(copy)
     TabCopyBtn.BackgroundColor3 = copy and Theme.Accent or Theme.Surface
     TabCopyBtn.TextColor3 = copy and Theme.Text or Theme.Muted
     TabImportBtn.BackgroundColor3 = copy and Theme.Surface or Theme.Accent
-    TabImportBtn.TextColor3 = Theme.Muted or Theme.Text
+    TabImportBtn.TextColor3 = copy and Theme.Muted or Theme.Text
     if not copy then loadBackupList() end
 end
 
@@ -1574,5 +1921,6 @@ CopyActionBtn.MouseButton1Click:Connect(startCopyProcess)
 CancelCopyBtn.MouseButton1Click:Connect(function() cancelRequested = true end)
 RefreshBtn.MouseButton1Click:Connect(loadBackupList)
 ImportActionBtn.MouseButton1Click:Connect(startImportProcess)
+ExportBtn.MouseButton1Click:Connect(startExportProcess)
 
-print("Sistema de Backup v3.7 carregado com ModuleScript de posições!")
+print("Sistema de Backup v3.8 carregado (com exportação .rbxm)!")
