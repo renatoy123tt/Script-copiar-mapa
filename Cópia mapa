@@ -1,18 +1,19 @@
 --[[
-    SISTEMA DE BACKUP E IMPORTAÇÃO DE MAPAS - Versão 4.0
+    SISTEMA DE BACKUP E IMPORTAÇÃO DE MAPAS - Versão 4.1
     (ModuleScript de Posições Originais + Exportação .rbxl)
     Interface compacta, janela arrastável e ícone flutuante circular
 
-    NOVIDADES v4.0
+    NOVIDADES v4.1
+    - Anti-travamento: objetos, blocos de terreno e pontos de streaming que travarem
+      são pulados automaticamente (timeout) e a cópia continua com o restante
+    - Objetos que travam são salvos como "esqueleto" (sem propriedades) para os filhos não ficarem órfãos
+
+    v4.0
     - Exporta .rbxl (lugar completo: Workspace + Lighting + Terrain) em vez de .rbxm
     - Se o mapa for grande, divide automaticamente em vários .rbxl (_parte1, _parte2, ...)
     - Lê TODAS as propriedades gravaveis de cada classe (baixa a lista oficial da API do Roblox;
       se a internet falhar, usa a lista interna ampliada)
-    - Copia propriedades ocultas (MeshData/ChildData de Unions, SmoothGrid/MaterialColors do Terrain,
-      InitialSize de MeshParts) quando o executor tem gethiddenproperty
-    - Corrige: "Anchored" e outras propriedades que não eram copiadas antes
-    - Varredura de streaming mais agressiva (paralela, mais rodadas, mais pontos)
-    - Limite de terreno aumentado
+    - Copia propriedades ocultas quando o executor tem gethiddenproperty
 ]]
 
 local Players = game:GetService("Players")
@@ -863,6 +864,34 @@ local function clearDefaults()
 end
 
 --------------------------------------------------------------------------------
+-- ANTI-TRAVAMENTO: roda uma função com limite de tempo; se travar, pula e segue
+--------------------------------------------------------------------------------
+
+local OBJ_TIMEOUT = 3     -- segundos máximos por objeto
+local SWEEP_TIMEOUT = 6   -- segundos máximos por ponto da varredura
+local VOXEL_TIMEOUT = 5   -- segundos máximos por bloco de terreno
+
+-- roda fn; se travar além do tempo, desiste e devolve false
+local function runWithTimeout(timeout, fn, ...)
+    local done, r = false, nil
+    local args = table.pack(...)
+    local th = task.spawn(function()
+        r = table.pack(pcall(fn, table.unpack(args, 1, args.n)))
+        done = true
+    end)
+    if not done then
+        local t0 = os.clock()
+        while not done and os.clock() - t0 < timeout do task.wait() end
+    end
+    if not done then
+        pcall(task.cancel, th)
+        return false, "timeout"
+    end
+    if not r[1] then return false, r[2] end
+    return true, table.unpack(r, 2, r.n)
+end
+
+--------------------------------------------------------------------------------
 -- Serviços / classes
 --------------------------------------------------------------------------------
 
@@ -1012,7 +1041,8 @@ local function copyTerrain(mapFolder, setStatus)
                     Vector3.new(vx * 4, vy * 4, vz * 4),
                     Vector3.new((vx + sx) * 4, (vy + sy) * 4, (vz + sz) * 4))
 
-                local okR, mats, occ = pcall(terrain.ReadVoxels, terrain, region, 4)
+                -- com limite de tempo: se esse bloco travar, pula e continua
+                local okR, mats, occ = runWithTimeout(VOXEL_TIMEOUT, terrain.ReadVoxels, terrain, region, 4)
                 if okR and mats and occ then
                     local size = mats.Size
                     local ax, ay, az = size.X, size.Y, size.Z
@@ -1049,7 +1079,7 @@ local function copyTerrain(mapFolder, setStatus)
 end
 
 --------------------------------------------------------------------------------
--- Varredura com streaming (mais agressiva: paralela, mais pontos, mais rodadas)
+-- Varredura com streaming (paralela, com timeout por ponto)
 --------------------------------------------------------------------------------
 
 local function streamingSweep(recList, setStatus)
@@ -1098,10 +1128,20 @@ local function streamingSweep(recList, setStatus)
         local active, finished = 0, 0
         for i, pos in ipairs(points) do
             if cancelRequested then break end
-            while active >= SWEEP_PARALLEL do task.wait() end
+            while active >= SWEEP_PARALLEL do
+                if cancelRequested then break end
+                task.wait()
+            end
             active = active + 1
             task.spawn(function()
-                pcall(function() player:RequestStreamAroundAsync(pos, 3) end)
+                local done = false
+                task.spawn(function()
+                    pcall(function() player:RequestStreamAroundAsync(pos, 3) end)
+                    done = true
+                end)
+                -- se o ponto não responder a tempo, libera a vaga e segue
+                local t0 = os.clock()
+                while not done and os.clock() - t0 < SWEEP_TIMEOUT do task.wait() end
                 active = active - 1
                 finished = finished + 1
             end)
@@ -1110,7 +1150,8 @@ local function streamingSweep(recList, setStatus)
                 task.wait(0.05)
             end
         end
-        while active > 0 do task.wait() end
+        local t0 = os.clock()
+        while active > 0 and os.clock() - t0 < SWEEP_TIMEOUT + 2 do task.wait() end
         task.wait(1)
     end
 end
@@ -1250,10 +1291,25 @@ local function runCopy()
         local first = (partIndex - 1) * CHUNK_SIZE + 1
         local last = math.min(partIndex * CHUNK_SIZE, total)
         for i = first, last do
-            local okS, entry = pcall(serializeRecord, ordered[i], records)
-            if okS then entries[#entries + 1] = entry else failedObjects = failedObjects + 1 end
+            local rec = ordered[i]
+            local okS, entry = runWithTimeout(OBJ_TIMEOUT, serializeRecord, rec, records)
+            if okS and entry then
+                entries[#entries + 1] = entry
+            else
+                failedObjects = failedObjects + 1
+                -- guarda um esqueleto (sem propriedades) para os filhos não ficarem órfãos
+                local pr = records[rec.parent]
+                local okN, nm, cn = pcall(function() return rec.inst.Name, rec.inst.ClassName end)
+                if okN then
+                    entries[#entries + 1] = {Id = rec.oid, ParentId = pr and pr.oid or 0,
+                        Root = rec.root, Name = nm, ClassName = cn, P = {}}
+                end
+            end
             processed = processed + 1
-            if processed % YIELD_EVERY == 0 then task.wait() end
+            if processed % YIELD_EVERY == 0 then
+                setStatus(string.format("Salvando parte %d/%d - objeto %d/%d", partIndex, totalParts, processed, total))
+                task.wait()
+            end
         end
 
         local okEnc, encoded = pcall(HttpService.JSONEncode, HttpService, {Objects = entries})
@@ -1331,7 +1387,7 @@ local function runCopy()
     setProgress(1)
     local msg = string.format("Sucesso! %d objetos, %d blocos de terreno.", total - failedObjects, terrainChunks)
     if failedObjects > 0 or failedFiles > 0 then
-        msg = msg .. string.format(" Falhas: %d objetos, %d arquivos.", failedObjects, failedFiles)
+        msg = msg .. string.format(" Pulados/falhas: %d objetos, %d arquivos.", failedObjects, failedFiles)
     end
     if apiClasses == nil then
         msg = msg .. " (Sem internet para a lista da API: usei a lista interna.)"
@@ -2352,4 +2408,4 @@ RefreshBtn.MouseButton1Click:Connect(loadBackupList)
 ImportActionBtn.MouseButton1Click:Connect(startImportProcess)
 ExportBtn.MouseButton1Click:Connect(startExportProcess)
 
-print("Sistema de Backup v4.0 carregado (exportação .rbxl, cópia completa)!")
+print("Sistema de Backup v4.1 carregado (anti-travamento, exportação .rbxl)!")
