@@ -1,7 +1,18 @@
 --[[
-    SISTEMA DE BACKUP E IMPORTAÇÃO DE MAPAS - Versão 3.8
-    (ModuleScript de Posições Originais + Exportação .rbxm)
+    SISTEMA DE BACKUP E IMPORTAÇÃO DE MAPAS - Versão 4.0
+    (ModuleScript de Posições Originais + Exportação .rbxl)
     Interface compacta, janela arrastável e ícone flutuante circular
+
+    NOVIDADES v4.0
+    - Exporta .rbxl (lugar completo: Workspace + Lighting + Terrain) em vez de .rbxm
+    - Se o mapa for grande, divide automaticamente em vários .rbxl (_parte1, _parte2, ...)
+    - Lê TODAS as propriedades gravaveis de cada classe (baixa a lista oficial da API do Roblox;
+      se a internet falhar, usa a lista interna ampliada)
+    - Copia propriedades ocultas (MeshData/ChildData de Unions, SmoothGrid/MaterialColors do Terrain,
+      InitialSize de MeshParts) quando o executor tem gethiddenproperty
+    - Corrige: "Anchored" e outras propriedades que não eram copiadas antes
+    - Varredura de streaming mais agressiva (paralela, mais rodadas, mais pontos)
+    - Limite de terreno aumentado
 ]]
 
 local Players = game:GetService("Players")
@@ -10,6 +21,8 @@ local Workspace = game:GetService("Workspace")
 local CoreGui = game:GetService("CoreGui")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+local CollectionService = game:GetService("CollectionService")
 
 local player = Players.LocalPlayer
 local userId = player and player.UserId or 0
@@ -26,6 +39,8 @@ local hasFileAPI = type(writefile) == "function" and type(readfile) == "function
     and type(listfiles) == "function" and type(makefolder) == "function"
     and type(isfolder) == "function" and type(delfile) == "function"
 
+local hasHidden = type(gethiddenproperty) == "function"
+
 local isRunning = false
 local cancelRequested = false
 local selectedBackupPath = nil
@@ -33,6 +48,18 @@ local ignoreMeshesEnabled = false -- Estado da opção de ignorar Mesh/Union
 
 -- Partes importadas nesta sessão, por backup: importedRegistry[caminho] = { {obj = Part, cf = CFrame original}, ... }
 local importedRegistry = {}
+
+-- Configurações (podem ser ajustadas)
+local CHUNK_SIZE = 100
+local YIELD_EVERY = 20
+local TERRAIN_CHUNK = 32
+local TERRAIN_MAX_CHUNKS = 200000
+local BACKUP_VERSION = 4          -- formato do backup (mantido: backups antigos v4 continuam funcionando)
+local RBXL_MAX_INSTANCES = 60000  -- acima disso o .rbxl é dividido em mais de um arquivo
+local MAX_SWEEP_ROUNDS = 6
+local MAX_SWEEP_POINTS = 12000
+local SWEEP_PARALLEL = 6
+local API_URL = "https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/roblox/API-Dump.json"
 
 --------------------------------------------------------------------------------
 -- 1. TEMA & HELPERS DE UI
@@ -334,10 +361,10 @@ UIListBS.Parent = BackupScroll
 local RefreshBtn = newButton(ImportContainer, "↻ Atualizar", Theme.Surface2, UDim2.new(0.4, -3, 0, 36), UDim2.new(0, 0, 0, 126), 12)
 local ImportActionBtn = newButton(ImportContainer, "IMPORTAR", Theme.Accent, UDim2.new(0.6, -3, 0, 36), UDim2.new(0.4, 3, 0, 126), 12)
 
-local ExportBtn = newButton(ImportContainer, "📦 EXPORTAR .RBXM", Theme.Warn, UDim2.new(1, 0, 0, 32), UDim2.new(0, 0, 0, 170), 12)
+local ExportBtn = newButton(ImportContainer, "📦 EXPORTAR .RBXL", Theme.Warn, UDim2.new(1, 0, 0, 32), UDim2.new(0, 0, 0, 170), 12)
 
 local StatusImport = newLabel(ImportContainer, "Selecione um dos seus backups na lista.",
-    UDim2.new(1, 0, 0, 60), UDim2.new(0, 2, 0, 208), 11)
+    UDim2.new(1, 0, 0, 70), UDim2.new(0, 2, 0, 208), 11)
 
 --------------------------------------------------------------------------------
 -- ÍCONE FLUTUANTE CIRCULAR (arrastável)
@@ -373,14 +400,6 @@ local function sanitizeName(text)
     return text
 end
 
-local Lighting = game:GetService("Lighting")
-local CollectionService = game:GetService("CollectionService")
-
-local CHUNK_SIZE = 100
-local YIELD_EVERY = 20
-local TERRAIN_CHUNK = 32
-local BACKUP_VERSION = 4
-
 local activeConn = nil
 
 --------------------------------------------------------------------------------
@@ -409,6 +428,65 @@ local function writeVerified(path, content)
     return false
 end
 
+-- Para arquivos grandes (.rbxl): só confere o tamanho se não for enorme (evita dobrar a memória)
+local function writeBig(path, content)
+    for _ = 1, 3 do
+        if pcall(writefile, path, content) then
+            if #content > 33554432 then return true end
+            local okR, back = pcall(readfile, path)
+            if okR and #back == #content then return true end
+        end
+        task.wait(0.3)
+    end
+    return false
+end
+
+--------------------------------------------------------------------------------
+-- Base64 (para guardar dados binários dentro do JSON)
+--------------------------------------------------------------------------------
+
+local B64CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local b64enc, b64dec = {}, {}
+for i = 1, 64 do
+    local ch = B64CHARS:sub(i, i)
+    b64enc[i - 1] = ch
+    b64dec[ch:byte()] = i - 1
+end
+
+local function toBase64(data)
+    local out, n = {}, 0
+    for i = 1, #data, 3 do
+        local a, b, c = string.byte(data, i, i + 2)
+        local v = a * 65536 + (b or 0) * 256 + (c or 0)
+        n = n + 1
+        out[n] = b64enc[bit32.rshift(v, 18)]
+            .. b64enc[bit32.band(bit32.rshift(v, 12), 63)]
+            .. (b and b64enc[bit32.band(bit32.rshift(v, 6), 63)] or "=")
+            .. (c and b64enc[bit32.band(v, 63)] or "=")
+        if n % 40000 == 0 then task.wait() end
+    end
+    return table.concat(out)
+end
+
+local function fromBase64(s)
+    s = (s:gsub("[^%w%+/]", ""))
+    local out, n = {}, 0
+    for i = 1, #s, 4 do
+        local a, b, c, d = string.byte(s, i, i + 3)
+        local v = b64dec[a] * 262144 + b64dec[b] * 4096 + (c and b64dec[c] * 64 or 0) + (d and b64dec[d] or 0)
+        n = n + 1
+        if not c then
+            out[n] = string.char(math.floor(v / 65536) % 256)
+        elseif not d then
+            out[n] = string.char(math.floor(v / 65536) % 256, math.floor(v / 256) % 256)
+        else
+            out[n] = string.char(math.floor(v / 65536) % 256, math.floor(v / 256) % 256, v % 256)
+        end
+        if n % 40000 == 0 then task.wait() end
+    end
+    return table.concat(out)
+end
+
 --------------------------------------------------------------------------------
 -- Codificação e Decodificação de Valores
 --------------------------------------------------------------------------------
@@ -418,9 +496,20 @@ local function sn(x)
     return math.clamp(x, -3.4e38, 3.4e38)
 end
 
-local function encodeValue(v, records)
+-- propriedades que são dados binários (nunca texto)
+local BIN_NAMES = {
+    ChildData = true, MeshData = true, PhysicsData = true,
+    SmoothGrid = true, PhysicsGrid = true, MaterialColors = true,
+}
+
+local function encodeValue(v, records, name)
     local t = typeof(v)
-    if t == "boolean" or t == "string" then
+    if t == "boolean" then
+        return v
+    elseif t == "string" then
+        if v ~= "" and ((name and BIN_NAMES[name]) or utf8.len(v) == nil) then
+            return {_t = "Bin", d = toBase64(v)}
+        end
         return v
     elseif t == "number" then
         return sn(v)
@@ -495,7 +584,23 @@ local function decodeValue(v)
 end
 
 --------------------------------------------------------------------------------
--- Propriedades e Grupos
+-- Leitura de propriedades (inclui propriedades ocultas quando o executor permite)
+--------------------------------------------------------------------------------
+
+local function rawIndex(o, n) return o[n] end
+
+local function readProp(obj, name)
+    local ok, v = pcall(rawIndex, obj, name)
+    if ok then return v end
+    if hasHidden then
+        local ok2, v2 = pcall(gethiddenproperty, obj, name)
+        if ok2 then return v2 end
+    end
+    return nil
+end
+
+--------------------------------------------------------------------------------
+-- Lista oficial de propriedades (API Dump do Roblox) + lista interna ampliada
 --------------------------------------------------------------------------------
 
 local textProps = {"Text", "TextColor3", "TextSize", "Font", "FontFace", "TextScaled", "TextWrapped",
@@ -506,18 +611,20 @@ local imageProps = {"Image", "ImageColor3", "ImageTransparency", "ScaleType", "S
 
 local propertyGroups = {
     {"Part", {"Shape"}},
-    {"MeshPart", {"MeshId", "TextureID", "RenderFidelity", "CollisionFidelity", "DoubleSided"}},
+    {"MeshPart", {"MeshId", "TextureID", "RenderFidelity", "CollisionFidelity", "DoubleSided", "InitialSize", "PhysicsData"}},
+    {"UnionOperation", {"UsePartColor", "SmoothingAngle", "AssetId", "ChildData", "MeshData", "PhysicsData"}},
     {"TrussPart", {"Style"}},
     {"SpawnLocation", {"Duration", "Neutral", "TeamColor", "AllowTeamChangeOnTouch", "Enabled"}},
     {"Seat", {"Disabled"}},
     {"VehicleSeat", {"Disabled", "HeadsUpDisplay", "MaxSpeed", "Steer", "Throttle", "Torque", "TurnSpeed"}},
     {"BasePart", {"Size", "CFrame", "Color", "Material", "MaterialVariant", "Transparency", "Reflectance",
-        "CanCollide", "CanTouch", "CanQuery", "CastShadow", "Massless", "Locked", "TopSurface", "BottomSurface",
-        "LeftSurface", "RightSurface", "FrontSurface", "BackSurface", "CustomPhysicalProperties",
+        "Anchored", "CanCollide", "CanTouch", "CanQuery", "CastShadow", "Massless", "Locked", "TopSurface",
+        "BottomSurface", "LeftSurface", "RightSurface", "FrontSurface", "BackSurface", "CustomPhysicalProperties",
         "CollisionGroup", "RootPriority"}},
     {"Model", {"LevelOfDetail", "ModelStreamingMode", "PrimaryPart", "WorldPivot"}},
     {"DataModelMesh", {"Scale", "Offset", "VertexColor"}},
     {"SpecialMesh", {"MeshType", "MeshId", "TextureId"}},
+    {"SurfaceAppearance", {"ColorMap", "MetalnessMap", "NormalMap", "RoughnessMap", "AlphaMode", "Color"}},
     {"Decal", {"Texture", "Color3", "Transparency", "ZIndex", "Face"}},
     {"Texture", {"StudsPerTileU", "StudsPerTileV", "OffsetStudsU", "OffsetStudsV"}},
     {"Light", {"Brightness", "Color", "Enabled", "Shadows"}},
@@ -604,11 +711,167 @@ for _, valueClass in ipairs({"StringValue", "IntValue", "NumberValue", "BoolValu
     table.insert(propertyGroups, {valueClass, {"Value"}})
 end
 
+-- nomes que nunca devem ser lidos pela lista automática
+local SKIP_API_NAMES = {
+    Name = true, Parent = true, Tags = true, Attributes = true, AttributesSerialize = true, Source = true,
+    ScriptGuid = true, UniqueId = true, HistoryId = true, SourceAssetId = true, LinkedSource = true,
+    Color3uint8 = true, size = true,
+}
+local API_CATEGORIES = {Primitive = true, Enum = true, DataType = true, Class = true}
+local NUM_KINDS = {int = "int", int64 = "int64", float = "float", double = "double"}
+
+local apiClasses = nil
+local apiTried = false
+local classPropCache = {}
+
+local function httpGet(url)
+    local ok, res = pcall(function() return game:HttpGet(url) end)
+    if ok and type(res) == "string" and #res > 0 then return res end
+    local req = (syn and syn.request) or request or http_request or (http and http.request)
+    if req then
+        local ok2, r = pcall(req, {Url = url, Method = "GET"})
+        if ok2 and type(r) == "table" and type(r.Body) == "string" and #r.Body > 0 then return r.Body end
+    end
+    return nil
+end
+
+local function ensureApi(setStatus)
+    if apiTried then return apiClasses ~= nil end
+    apiTried = true
+    if setStatus then setStatus("Baixando a lista de propriedades do Roblox...") end
+    local raw = httpGet(API_URL)
+    if not raw then return false end
+    local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+    if not ok or type(data) ~= "table" or type(data.Classes) ~= "table" then return false end
+
+    local classes = {}
+    for _, c in ipairs(data.Classes) do
+        local names, num = {}, {}
+        for _, m in ipairs(c.Members or {}) do
+            if m.MemberType == "Property" and m.ValueType then
+                local cat, nm = m.ValueType.Category, m.ValueType.Name
+                if cat == "Primitive" and NUM_KINDS[nm] then num[m.Name] = NUM_KINDS[nm] end
+                local ser = m.Serialization
+                if ser and ser.CanSave and API_CATEGORIES[cat] and not SKIP_API_NAMES[m.Name] then
+                    local deprecated = false
+                    for _, tg in ipairs(m.Tags or {}) do
+                        if tg == "Deprecated" then deprecated = true break end
+                    end
+                    if not deprecated then names[#names + 1] = m.Name end
+                end
+            end
+        end
+        classes[c.Name] = {super = c.Superclass, names = names, num = num}
+    end
+    apiClasses = classes
+    table.clear(classPropCache)
+    return true
+end
+
+local function numKindOf(className, name)
+    if not apiClasses then return nil end
+    local c = className
+    while c do
+        local info = apiClasses[c]
+        if not info then return nil end
+        local k = info.num[name]
+        if k then return k end
+        c = info.super
+    end
+    return nil
+end
+
+-- lista de nomes de propriedades que valem para este objeto (cache por classe)
+local function propListFor(obj)
+    local cn = obj.ClassName
+    local cached = classPropCache[cn]
+    if cached then return cached end
+
+    local list, seen = {}, {}
+    local function add(name)
+        if not seen[name] then
+            seen[name] = true
+            list[#list + 1] = name
+        end
+    end
+
+    for _, group in ipairs(propertyGroups) do
+        local okIs, isA = pcall(obj.IsA, obj, group[1])
+        if okIs and isA then
+            for _, name in ipairs(group[2]) do add(name) end
+        end
+    end
+
+    if apiClasses then
+        local c = cn
+        while c do
+            local info = apiClasses[c]
+            if not info then break end
+            for _, name in ipairs(info.names) do add(name) end
+            c = info.super
+        end
+    end
+
+    classPropCache[cn] = list
+    return list
+end
+
+--------------------------------------------------------------------------------
+-- Valores padrão (para não gravar o que já é igual ao padrão e deixar o backup leve)
+--------------------------------------------------------------------------------
+
+local NIL, NONE = {}, {}
+local defaultObjs = {}
+local defaultVals = {}
+
+local function getDefaultObj(cn)
+    local d = defaultObjs[cn]
+    if d == nil then
+        local ok, o = pcall(Instance.new, cn)
+        d = (ok and o) or false
+        defaultObjs[cn] = d
+    end
+    return d
+end
+
+local function defaultValue(cn, name)
+    local dv = defaultVals[cn]
+    if not dv then
+        dv = {}
+        defaultVals[cn] = dv
+    end
+    local v = dv[name]
+    if v == nil then
+        local d = getDefaultObj(cn)
+        if d then
+            local val = readProp(d, name)
+            v = (val == nil) and NIL or val
+        else
+            v = NONE
+        end
+        dv[name] = v
+    end
+    return v
+end
+
+local function clearDefaults()
+    for _, o in pairs(defaultObjs) do
+        if o then pcall(function() o:Destroy() end) end
+    end
+    table.clear(defaultObjs)
+    table.clear(defaultVals)
+end
+
+--------------------------------------------------------------------------------
+-- Serviços / classes
+--------------------------------------------------------------------------------
+
 local lightingProps = {"Ambient", "Brightness", "ColorShift_Bottom", "ColorShift_Top", "EnvironmentDiffuseScale",
     "EnvironmentSpecularScale", "GlobalShadows", "OutdoorAmbient", "ShadowSoftness", "ClockTime",
-    "GeographicLatitude", "ExposureCompensation", "FogColor", "FogEnd", "FogStart"}
-local workspaceProps = {"Gravity"}
-local terrainProps = {"WaterColor", "WaterReflectance", "WaterTransparency", "WaterWaveSize", "WaterWaveSpeed", "Decoration"}
+    "GeographicLatitude", "ExposureCompensation", "FogColor", "FogEnd", "FogStart", "Technology"}
+local workspaceProps = {"Gravity", "FallenPartsDestroyHeight", "AirDensity", "GlobalWind"}
+local terrainProps = {"WaterColor", "WaterReflectance", "WaterTransparency", "WaterWaveSize", "WaterWaveSpeed",
+    "Decoration", "SmoothGrid", "PhysicsGrid", "MaterialColors"}
 
 local excludedClasses = {
     Camera = true, Terrain = true,
@@ -616,12 +879,14 @@ local excludedClasses = {
     Player = true, PlayerGui = true, Backpack = true, PlayerScripts = true, StarterGear = true,
 }
 
+local ALWAYS_SAVE = {CFrame = true, Size = true, Color = true}
+
 local function serializeProps(obj, list)
     local P = {}
     for _, name in ipairs(list) do
-        local ok, v = pcall(function() return obj[name] end)
-        if ok and v ~= nil then
-            local enc = encodeValue(v, nil)
+        local v = readProp(obj, name)
+        if v ~= nil then
+            local enc = encodeValue(v, nil, name)
             if enc ~= nil then P[#P + 1] = {name, enc} end
         end
     end
@@ -640,19 +905,18 @@ local function serializeRecord(rec, records)
         P = {},
     }
 
-    local seen = {}
-    for _, group in ipairs(propertyGroups) do
-        local okIs, isA = pcall(function() return obj:IsA(group[1]) end)
-        if okIs and isA then
-            for _, name in ipairs(group[2]) do
-                if not seen[name] then
-                    seen[name] = true
-                    local ok, v = pcall(function() return obj[name] end)
-                    if ok and v ~= nil then
-                        local enc = encodeValue(v, records)
-                        if enc ~= nil then entry.P[#entry.P + 1] = {name, enc} end
-                    end
-                end
+    local cn = obj.ClassName
+    for _, name in ipairs(propListFor(obj)) do
+        local v = readProp(obj, name)
+        if v ~= nil then
+            local skip = false
+            if not ALWAYS_SAVE[name] then
+                local dv = defaultValue(cn, name)
+                if dv ~= NONE and dv ~= NIL and dv == v then skip = true end
+            end
+            if not skip then
+                local enc = encodeValue(v, records, name)
+                if enc ~= nil then entry.P[#entry.P + 1] = {name, enc} end
             end
         end
     end
@@ -675,7 +939,7 @@ local function serializeRecord(rec, records)
 end
 
 --------------------------------------------------------------------------------
--- Terreno (voxels)
+-- Terreno (voxels) - usado para importar de volta no jogo
 --------------------------------------------------------------------------------
 
 local function rleEncode(flat)
@@ -718,8 +982,8 @@ local function copyTerrain(mapFolder, setStatus)
     local nz = math.ceil((mx.Z - mn.Z + 1) / C)
     local totalChunks = nx * ny * nz
     if totalChunks <= 0 then return 0, 0 end
-    if totalChunks > 30000 then
-        setStatus("Terreno grande demais, foi ignorado.")
+    if totalChunks > TERRAIN_MAX_CHUNKS then
+        setStatus("Terreno enorme: os voxels foram ignorados (o .rbxl ainda leva o terreno se o executor suportar).")
         task.wait(2)
         return 0, 0
     end
@@ -785,17 +1049,17 @@ local function copyTerrain(mapFolder, setStatus)
 end
 
 --------------------------------------------------------------------------------
--- Varredura com streaming
+-- Varredura com streaming (mais agressiva: paralela, mais pontos, mais rodadas)
 --------------------------------------------------------------------------------
 
 local function streamingSweep(recList, setStatus)
     if not Workspace.StreamingEnabled then return end
 
     local step = 256
-    pcall(function() step = math.clamp(Workspace.StreamingTargetRadius * 0.8, 64, 512) end)
+    pcall(function() step = math.clamp(Workspace.StreamingTargetRadius * 0.7, 64, 512) end)
 
     local lastCount = -1
-    for round = 1, 3 do
+    for round = 1, MAX_SWEEP_ROUNDS do
         if cancelRequested then return end
         if #recList == lastCount then break end
         lastCount = #recList
@@ -820,7 +1084,7 @@ local function streamingSweep(recList, setStatus)
             return (math.floor((maxX - minX) / sz) + 2) * (math.floor((maxY - minY) / sz) + 2)
                 * (math.floor((maxZ - minZ) / sz) + 2)
         end
-        while gridCount(s) > 3000 do s = s * 1.25 end
+        while gridCount(s) > MAX_SWEEP_POINTS do s = s * 1.2 end
 
         local points = {}
         for x = minX, maxX + s, s do
@@ -831,12 +1095,22 @@ local function streamingSweep(recList, setStatus)
             end
         end
 
+        local active, finished = 0, 0
         for i, pos in ipairs(points) do
-            if cancelRequested then return end
-            setStatus(string.format("Carregando o mapa (rodada %d/3): %d/%d", round, i, #points))
-            pcall(function() player:RequestStreamAroundAsync(pos, 2) end)
-            task.wait(0.1)
+            if cancelRequested then break end
+            while active >= SWEEP_PARALLEL do task.wait() end
+            active = active + 1
+            task.spawn(function()
+                pcall(function() player:RequestStreamAroundAsync(pos, 3) end)
+                active = active - 1
+                finished = finished + 1
+            end)
+            if i % 4 == 0 then
+                setStatus(string.format("Carregando o mapa (rodada %d/%d): %d/%d", round, MAX_SWEEP_ROUNDS, finished, #points))
+                task.wait(0.05)
+            end
         end
+        while active > 0 do task.wait() end
         task.wait(1)
     end
 end
@@ -861,6 +1135,8 @@ end
 local function runCopy()
     local function setStatus(text) StatusCopy.Text = text end
 
+    ensureApi(setStatus)
+
     local records, recList = {}, {}
 
     local function register(inst, root)
@@ -880,23 +1156,29 @@ local function runCopy()
         recList[#recList + 1] = rec
     end
 
-    setStatus("Escaneando o mapa...")
-    activeConn = Workspace.DescendantAdded:Connect(function(d) register(d, "Workspace") end)
-
-    local n = 0
-    for _, svc in ipairs({{Workspace, "Workspace"}, {Lighting, "Lighting"}}) do
-        for _, d in ipairs(svc[1]:GetDescendants()) do
-            register(d, svc[2])
-            n = n + 1
-            if n % 500 == 0 then task.wait() end
+    local function scanAll()
+        local n = 0
+        for _, svc in ipairs({{Workspace, "Workspace"}, {Lighting, "Lighting"}}) do
+            for _, d in ipairs(svc[1]:GetDescendants()) do
+                register(d, svc[2])
+                n = n + 1
+                if n % 500 == 0 then task.wait() end
+            end
         end
     end
 
+    setStatus("Escaneando o mapa...")
+    activeConn = Workspace.DescendantAdded:Connect(function(d) register(d, "Workspace") end)
+
+    scanAll()
     streamingSweep(recList, setStatus)
     if cancelRequested then
         setStatus("Cópia cancelada.")
         return
     end
+    -- nova passada: pega o que carregou durante a varredura
+    setStatus("Conferindo se faltou algo...")
+    scanAll()
     if activeConn then activeConn:Disconnect(); activeConn = nil end
 
     local children = {}
@@ -958,6 +1240,7 @@ local function runCopy()
     for partIndex = 1, totalParts do
         if cancelRequested then
             deleteBackupFolder(mapFolder)
+            clearDefaults()
             setProgress(0)
             setStatus("Cópia cancelada.")
             return
@@ -1001,6 +1284,7 @@ local function runCopy()
         local tf, tc = copyTerrain(mapFolder, setStatus)
         if tf == nil then
             deleteBackupFolder(mapFolder)
+            clearDefaults()
             setProgress(0)
             setStatus("Cópia cancelada.")
             return
@@ -1008,6 +1292,7 @@ local function runCopy()
         terrainFiles, terrainChunks = tf, tc
     end
 
+    setStatus("Salvando configurações do mundo...")
     local services = {
         Lighting = serializeProps(Lighting, lightingProps),
         Workspace = serializeProps(Workspace, workspaceProps),
@@ -1015,8 +1300,12 @@ local function runCopy()
         TerrainColors = {},
     }
     local terrain = Workspace:FindFirstChildOfClass("Terrain")
+    local hasTerrainGrid = false
     if terrain then
         services.TerrainProps = serializeProps(terrain, terrainProps)
+        for _, pair in ipairs(services.TerrainProps) do
+            if pair[1] == "SmoothGrid" then hasTerrainGrid = true end
+        end
         for _, m in ipairs(Enum.Material:GetEnumItems()) do
             local okC, col = pcall(terrain.GetMaterialColor, terrain, m)
             if okC and col then services.TerrainColors[m.Name] = encodeValue(col, nil) end
@@ -1034,12 +1323,21 @@ local function runCopy()
         TotalParts = totalParts,
         TerrainParts = terrainFiles,
         TerrainChunks = terrainChunks,
+        HasTerrainGrid = hasTerrainGrid,
+        UsedApiDump = apiClasses ~= nil,
     }))
 
+    clearDefaults()
     setProgress(1)
     local msg = string.format("Sucesso! %d objetos, %d blocos de terreno.", total - failedObjects, terrainChunks)
     if failedObjects > 0 or failedFiles > 0 then
         msg = msg .. string.format(" Falhas: %d objetos, %d arquivos.", failedObjects, failedFiles)
+    end
+    if apiClasses == nil then
+        msg = msg .. " (Sem internet para a lista da API: usei a lista interna.)"
+    end
+    if hasTerrain and not hasTerrainGrid then
+        msg = msg .. " Aviso: seu executor não leu o terreno oculto; o .rbxl pode sair sem terreno."
     end
     setStatus(msg)
 end
@@ -1061,6 +1359,7 @@ local function startCopyProcess()
         local ok, err = pcall(runCopy)
         if not ok then StatusCopy.Text = "Erro durante a cópia: " .. tostring(err) end
         if activeConn then activeConn:Disconnect(); activeConn = nil end
+        clearDefaults()
         finishCopy()
     end)
 end
@@ -1309,6 +1608,8 @@ local function runImport()
                         local name, enc = pair[1], pair[2]
                         if type(enc) == "table" and enc._t == "Ref" then
                             pending[#pending + 1] = {obj = obj, prop = name, id = enc.id}
+                        elseif type(enc) == "table" and enc._t == "Bin" then
+                            -- dados binários só servem para o .rbxl; não dá para aplicar no jogo ao vivo
                         elseif name == "WorldPivot" then
                             pending[#pending + 1] = {obj = obj, prop = name, enc = enc}
                         else
@@ -1472,7 +1773,10 @@ local function runImport()
 
     local function applyList(target, list)
         for _, pair in ipairs(list or {}) do
-            pcall(function() target[pair[1]] = decodeValue(pair[2]) end)
+            local enc = pair[2]
+            if not (type(enc) == "table" and enc._t == "Bin") then
+                pcall(function() target[pair[1]] = decodeValue(enc) end)
+            end
         end
     end
 
@@ -1547,7 +1851,7 @@ local function startImportProcess()
 end
 
 --------------------------------------------------------------------------------
--- 5.5 EXPORTAR RBXM (formato binário)
+-- 5.5 EXPORTAR RBXL (formato binário de lugar, dividido em partes se for grande)
 --------------------------------------------------------------------------------
 
 local function u32(n) return string.pack("<I4", n) end
@@ -1693,6 +1997,7 @@ end
 local INT_PROPS = {ZIndex = true, LayoutOrder = true, TextSize = true, BorderSizePixel = true,
     RootPriority = true, StarCount = true, Segments = true, Duration = true, ScrollBarThickness = true}
 local SKIP_PROPS = {WorldPivot = true, CanvasPosition = true, Playing = true, TimePosition = true}
+local SERVICE_CLASSES = {Workspace = true, Lighting = true}
 
 local bpCache = {}
 local function isBasePartClass(cn)
@@ -1716,6 +2021,11 @@ local function classify(className, name, v)
     elseif t == "number" then
         if className == "IntValue" and name == "Value" then return 0x1B, name end
         if className == "NumberValue" and name == "Value" then return 0x05, name end
+        local kind = numKindOf(className, name)
+        if kind == "int" then return 0x03, name
+        elseif kind == "int64" then return 0x1B, name
+        elseif kind == "double" then return 0x05, name
+        elseif kind == "float" then return 0x04, name end
         if INT_PROPS[name] then return 0x03, name end
         return 0x04, name
     elseif t == "EnumItem" then return 0x12, name
@@ -1744,6 +2054,167 @@ local function chunk(name4, payload)
     return name4 .. u32(0) .. u32(#payload) .. u32(0) .. payload
 end
 
+-- valor padrão de uma propriedade (usado para preencher instâncias que não gravaram esse valor)
+local function defaultFor(cn, srcName, tc)
+    local d = getDefaultObj(cn)
+    if not d then return nil end
+    local v = readProp(d, srcName)
+    if v == nil then return nil end
+    local t2 = classify(cn, srcName, v)
+    if t2 == tc then return v end
+    return nil
+end
+
+-- converte as propriedades de uma entrada do backup para o formato do arquivo
+local function convertProps(className, e, refOf)
+    local props, src = {}, {}
+    props["Name"] = {0x01, e.Name or className}
+    for _, pair in ipairs(e.P or {}) do
+        local name, enc = pair[1], pair[2]
+        if not SKIP_PROPS[name] then
+            if type(enc) == "table" and enc._t == "Ref" then
+                local r = refOf[enc.id]
+                if r then props[name] = {0x13, r}; src[name] = name end
+            elseif type(enc) == "table" and enc._t == "Bin" then
+                local okB, raw = pcall(fromBase64, enc.d)
+                if okB then props[name] = {0x01, raw}; src[name] = name end
+            else
+                local ok, v = pcall(decodeValue, enc)
+                if ok and v ~= nil then
+                    local tc, fname = classify(className, name, v)
+                    if tc then props[fname] = {tc, v}; src[fname] = name end
+                end
+            end
+        end
+    end
+    if e.T and #e.T > 0 then props["Tags"] = {0x01, table.concat(e.T, "\0")} end
+    return props, src
+end
+
+-- monta UM arquivo .rbxl com as entradas [first..last]
+local function buildPlaceFile(entries, first, last, services, isFirstFile, setStatus, label)
+    local list = {}
+    local function addInst(cn, props, src, parentRef)
+        local ref = #list
+        list[#list + 1] = {cn = cn, props = props, src = src, parent = parentRef, ref = ref}
+        return ref
+    end
+    local function svcEntry(name, pairsList) return {Name = name, P = pairsList or {}} end
+
+    -- Workspace (sempre) / Lighting + Terrain (só no primeiro arquivo)
+    local wProps, wSrc = convertProps("Workspace", svcEntry("Workspace", services.Workspace), {})
+    wProps["StreamingEnabled"] = {0x02, false}
+    local wRef = addInst("Workspace", wProps, wSrc, -1)
+
+    local lRef
+    if isFirstFile then
+        local lProps, lSrc = convertProps("Lighting", svcEntry("Lighting", services.Lighting), {})
+        lRef = addInst("Lighting", lProps, lSrc, -1)
+        if services.TerrainProps and #services.TerrainProps > 0 then
+            local tProps, tSrc = convertProps("Terrain", svcEntry("Terrain", services.TerrainProps), {})
+            addInst("Terrain", tProps, tSrc, wRef)
+        end
+    end
+
+    local base = #list
+    local refOf = {}
+    for i = first, last do
+        refOf[entries[i].Id] = base + (i - first)
+    end
+
+    for i = first, last do
+        local e = entries[i]
+        local props, src = convertProps(e.ClassName, e, refOf)
+        local parentRef
+        if e.ParentId == 0 then
+            if e.Root == "Lighting" and lRef then parentRef = lRef else parentRef = wRef end
+        else
+            parentRef = refOf[e.ParentId] or wRef -- sem pai neste arquivo: vai para a raiz do Workspace
+        end
+        addInst(e.ClassName, props, src, parentRef)
+        if (i - first) % 200 == 0 then
+            setStatus(string.format("%sConvertendo %d / %d", label, i - first + 1, last - first + 1))
+            task.wait()
+        end
+    end
+
+    -- agrupa por classe
+    local classes, classOrder = {}, {}
+    for _, inst in ipairs(list) do
+        local cls = classes[inst.cn]
+        if not cls then
+            cls = {idx = #classOrder, name = inst.cn, list = {}, names = {}, nameSeen = {}, srcName = {}}
+            classes[inst.cn] = cls
+            classOrder[#classOrder + 1] = cls
+        end
+        cls.list[#cls.list + 1] = inst
+        for fname in pairs(inst.props) do
+            if not cls.nameSeen[fname] then
+                cls.nameSeen[fname] = true
+                cls.names[#cls.names + 1] = fname
+            end
+        end
+        for fname, s in pairs(inst.src) do
+            if not cls.srcName[fname] then cls.srcName[fname] = s end
+        end
+    end
+
+    -- chunks
+    local out = {}
+    out[1] = "<roblox!\137\255\13\10\26\10" .. string.pack("<I2", 0)
+        .. string.pack("<i4", #classOrder) .. string.pack("<i4", #list) .. string.rep("\0", 8)
+
+    for _, cls in ipairs(classOrder) do
+        local refs = map(cls.list, function(inst) return inst.ref end)
+        local isSvc = SERVICE_CLASSES[cls.name] == true
+        out[#out + 1] = chunk("INST", u32(cls.idx) .. lp(cls.name) .. (isSvc and "\1" or "\0")
+            .. u32(#refs) .. refArray(refs) .. (isSvc and string.rep("\1", #refs) or ""))
+    end
+
+    for ci, cls in ipairs(classOrder) do
+        for _, name in ipairs(cls.names) do
+            local tc, firstVal
+            for _, inst in ipairs(cls.list) do
+                local p = inst.props[name]
+                if p then tc = p[1]; firstVal = p[2]; break end
+            end
+
+            local fillVal
+            if tc == 0x13 then
+                fillVal = -1
+            elseif name == "Tags" then
+                fillVal = ""
+            else
+                fillVal = defaultFor(cls.name, cls.srcName[name] or name, tc)
+                if fillVal == nil then fillVal = firstVal end
+            end
+
+            local vals = {}
+            for i, inst in ipairs(cls.list) do
+                local p = inst.props[name]
+                if p and p[1] == tc then vals[i] = p[2] else vals[i] = fillVal end
+            end
+
+            local okE, payload = pcall(encodeVals, tc, vals)
+            if okE and payload then
+                out[#out + 1] = chunk("PROP", u32(cls.idx) .. lp(name) .. string.char(tc) .. payload)
+            end
+        end
+        setStatus(string.format("%sGerando propriedades %d / %d classes", label, ci, #classOrder))
+        task.wait()
+    end
+
+    local children, parents = {}, {}
+    for _, inst in ipairs(list) do
+        children[#children + 1] = inst.ref
+        parents[#parents + 1] = inst.parent
+    end
+    out[#out + 1] = chunk("PRNT", "\0" .. u32(#children) .. refArray(children) .. refArray(parents))
+    out[#out + 1] = chunk("END\0", "</roblox>")
+
+    return table.concat(out), #list
+end
+
 local function runExport()
     local backupPath = selectedBackupPath
     local backupName = backupPath:match("([^/\\]+)$") or "Mapa"
@@ -1759,123 +2230,80 @@ local function runExport()
         setStatus("Backup de versão antiga, incompatível."); return
     end
 
-    -- 1) lê todas as partes. Id 0 = Folder raiz sintética que guarda tudo.
-    local insts = {{Id = 0, ParentId = -1, ClassName = "Folder", Name = backupName, P = {}}}
+    ensureApi(setStatus) -- melhora a escolha dos tipos numéricos (int/float)
+
+    -- 1) lê todas as partes do backup
+    local entries = {}
     for partIdx = 1, info.TotalParts or 0 do
         local okP, raw = pcall(readfile, string.format("%s/Parte_%03d.json", backupPath, partIdx))
         if okP then
             local okD, data = pcall(HttpService.JSONDecode, HttpService, raw)
             if okD and data.Objects then
-                for _, e in ipairs(data.Objects) do insts[#insts + 1] = e end
+                for _, e in ipairs(data.Objects) do entries[#entries + 1] = e end
             end
         end
         setStatus(string.format("Lendo parte %d / %d", partIdx, info.TotalParts or 0))
         task.wait()
     end
 
-    local idSet = {}
-    for _, e in ipairs(insts) do idSet[e.Id] = true end
-
-    -- 2) agrupa por classe e converte propriedades
-    local classes, classOrder = {}, {}
-    for i, e in ipairs(insts) do
-        local cls = classes[e.ClassName]
-        if not cls then
-            cls = {idx = #classOrder, name = e.ClassName, list = {}, names = {}, nameSeen = {}}
-            classes[e.ClassName] = cls
-            classOrder[#classOrder + 1] = cls
-        end
-        cls.list[#cls.list + 1] = e
-
-        local props = {}
-        props["Name"] = {0x01, e.Name or e.ClassName}
-        for _, pair in ipairs(e.P or {}) do
-            local name, enc = pair[1], pair[2]
-            if not SKIP_PROPS[name] then
-                if type(enc) == "table" and enc._t == "Ref" then
-                    if idSet[enc.id] then props[name] = {0x13, enc.id} end
-                else
-                    local ok, v = pcall(decodeValue, enc)
-                    if ok and v ~= nil then
-                        local tc, fname = classify(e.ClassName, name, v)
-                        if tc then props[fname] = {tc, v} end
-                    end
-                end
-            end
-        end
-        if e.T and #e.T > 0 then props["Tags"] = {0x01, table.concat(e.T, "\0")} end
-
-        e._props = props
-        for name in pairs(props) do
-            if not cls.nameSeen[name] then
-                cls.nameSeen[name] = true
-                cls.names[#cls.names + 1] = name
-            end
-        end
-        if i % 500 == 0 then
-            setStatus(string.format("Convertendo %d / %d", i, #insts))
-            task.wait()
-        end
+    local services = {}
+    local okSv, svRaw = pcall(readfile, backupPath .. "/Servicos.json")
+    if okSv then
+        local okD, sv = pcall(HttpService.JSONDecode, HttpService, svRaw)
+        if okD and type(sv) == "table" then services = sv end
     end
 
-    -- 3) monta os chunks
-    local out = {}
-    out[1] = "<roblox!\137\255\13\10\26\10" .. string.pack("<I2", 0)
-        .. string.pack("<i4", #classOrder) .. string.pack("<i4", #insts) .. string.rep("\0", 8)
+    -- 2) decide em quantos arquivos dividir
+    local total = #entries
+    local nFiles = math.max(1, math.ceil(total / RBXL_MAX_INSTANCES))
+    local per = math.max(1, math.ceil(total / nFiles))
 
-    for _, cls in ipairs(classOrder) do
-        local refs = map(cls.list, function(e) return e.Id end)
-        out[#out + 1] = chunk("INST", u32(cls.idx) .. lp(cls.name) .. "\0" .. u32(#refs) .. refArray(refs))
-    end
+    local baseName = sanitizeName(backupName)
+    if baseName == "" then baseName = "Mapa" end
 
-    for ci, cls in ipairs(classOrder) do
-        for _, name in ipairs(cls.names) do
-            local tc, first
-            for _, e in ipairs(cls.list) do
-                local p = e._props[name]
-                if p then tc = p[1]; first = p[2]; break end
+    local written, failedFiles, totalInst = {}, 0, 0
+    for k = 1, nFiles do
+        local first = (k - 1) * per + 1
+        local last = math.min(k * per, total)
+        local label = nFiles > 1 and string.format("[Arquivo %d/%d] ", k, nFiles) or ""
+
+        local okB, data, count = pcall(buildPlaceFile, entries, first, last, services, k == 1, setStatus, label)
+        if okB and data then
+            local path = (nFiles == 1) and (baseName .. ".rbxl") or string.format("%s_parte%d.rbxl", baseName, k)
+            setStatus(label .. "Gravando " .. path .. "...")
+            if writeBig(path, data) then
+                written[#written + 1] = string.format("%s (%.1f MB)", path, #data / 1048576)
+                totalInst = totalInst + (count or 0)
+            else
+                failedFiles = failedFiles + 1
             end
-            local vals = {}
-            for i, e in ipairs(cls.list) do
-                local p = e._props[name]
-                if p and p[1] == tc then
-                    vals[i] = p[2]
-                elseif tc == 0x13 then
-                    vals[i] = -1
-                elseif name == "Tags" then
-                    vals[i] = ""
-                else
-                    vals[i] = first
-                end
-            end
-            local okE, payload = pcall(encodeVals, tc, vals)
-            if okE and payload then
-                out[#out + 1] = chunk("PROP", u32(cls.idx) .. lp(name) .. string.char(tc) .. payload)
-            end
+        else
+            failedFiles = failedFiles + 1
+            setStatus(label .. "Erro ao montar: " .. tostring(data))
+            task.wait(2)
         end
-        setStatus(string.format("Gerando propriedades %d / %d classes", ci, #classOrder))
+        data = nil
         task.wait()
     end
+    clearDefaults()
 
-    local children, parents = {}, {}
-    for _, e in ipairs(insts) do
-        children[#children + 1] = e.Id
-        parents[#parents + 1] = (e.ParentId == -1) and -1 or ((idSet[e.ParentId] or e.ParentId == 0) and e.ParentId or 0)
+    if #written == 0 then
+        setStatus("Erro ao gravar o .rbxl (arquivo grande demais para o executor?).")
+        return
     end
-    out[#out + 1] = chunk("PRNT", "\0" .. u32(#children) .. refArray(children) .. refArray(parents))
-    out[#out + 1] = chunk("END\0", "</roblox>")
 
-    -- 4) grava na pasta workspace do executor
-    setStatus("Gravando arquivo...")
-    local fileName = sanitizeName(backupName)
-    if fileName == "" then fileName = "Mapa" end
-    local path = fileName .. ".rbxm"
-    local data = table.concat(out)
-    if writeVerified(path, data) then
-        setStatus(string.format("Pronto! %d objetos → workspace/%s (%.1f MB)", #insts - 1, path, #data / 1048576))
-    else
-        setStatus("Erro ao gravar o .rbxm (arquivo grande demais?).")
+    local msg = string.format("Pronto! %d arquivo(s) na pasta workspace do executor: %s",
+        #written, table.concat(written, ", "))
+    if nFiles > 1 then
+        msg = msg .. ". Abra a parte1 no Studio e copie o conteúdo do Workspace das outras partes para ela."
     end
+    if info.TerrainChunks and info.TerrainChunks > 0 and not info.HasTerrainGrid then
+        msg = msg .. " Aviso: o terreno não entrou no .rbxl (executor sem gethiddenproperty)."
+    end
+    if failedFiles > 0 then
+        msg = msg .. string.format(" Falhou: %d arquivo(s).", failedFiles)
+    end
+    setStatus(msg)
 end
 
 local function startExportProcess()
@@ -1886,6 +2314,7 @@ local function startExportProcess()
     task.spawn(function()
         local ok, err = pcall(runExport)
         if not ok then StatusImport.Text = "Erro ao exportar: " .. tostring(err) end
+        clearDefaults()
         isRunning = false
     end)
 end
@@ -1923,4 +2352,4 @@ RefreshBtn.MouseButton1Click:Connect(loadBackupList)
 ImportActionBtn.MouseButton1Click:Connect(startImportProcess)
 ExportBtn.MouseButton1Click:Connect(startExportProcess)
 
-print("Sistema de Backup v3.8 carregado (com exportação .rbxm)!")
+print("Sistema de Backup v4.0 carregado (exportação .rbxl, cópia completa)!")
